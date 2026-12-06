@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "livekit-sfu-router"
+version = "0.1.0"
+description = "Route MatrixRTC token requests to independent regional LiveKit SFUs."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["aiohttp>=3.9", "PyJWT>=2.8", "maxminddb>=2.6", "multidict>=6.0", "yarl>=1.9"]
+
+[project.urls]
+Repository = "https://github.com/mindroom-ai/livekit-sfu-router"
+
+[project.scripts]
+livekit-sfu-router = "livekit_sfu_router.router:main"
+
+[dependency-groups]
+dev = ["mypy>=1.14", "pytest>=8.4", "pytest-asyncio>=1.0", "ruff>=0.13"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/README.md", "/LICENSE", "/pyproject.toml"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "E", "F", "I", "RUF", "SIM", "UP", "W"]
+
+[tool.mypy]
+strict = true
+packages = ["livekit_sfu_router"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
