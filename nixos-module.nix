@@ -52,6 +52,7 @@ in
     upstreamTimeoutSeconds = option types.number 10.0 "Token issuer request timeout, in seconds (zero disables it).";
     roomCacheTtlSeconds = option types.number 30.0 "Initial room placement pin duration, in seconds.";
     failThreshold = option types.ints.positive 2 "Consecutive ListRooms or media TCP failures before marking that probe unhealthy.";
+    memoryMax = option types.str "256M" "Systemd memory limit for the router service.";
     logLevel = option (types.enum [ "CRITICAL" "ERROR" "WARNING" "INFO" "DEBUG" ]) "INFO" "Python logging level.";
     after = option (types.listOf types.str) [ ] "Additional systemd ordering dependencies.";
     extraRestartTriggers = option (types.listOf types.anything) [ ] "Extra restart triggers, such as encrypted credential source files.";
@@ -123,6 +124,8 @@ in
         ProtectKernelModules = true;
         ProtectControlGroups = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
+        MemoryMax = cfg.memoryMax;
+        TasksMax = 64;
         Restart = "on-failure";
         RestartSec = 5;
         UMask = "077";

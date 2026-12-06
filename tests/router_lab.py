@@ -55,8 +55,8 @@ class Peer:
         assert claims["video"] == {"roomList": True}
         assert claims["nbf"] <= time.time() < claims["exp"]
         assert claims["exp"] - claims["nbf"] == 35
-        if self.probe_hook:
-            await self.probe_hook()
+        if self.probe_hook and (response := await self.probe_hook(request)) is not None:
+            return response
         return web.json_response({"rooms": self.rooms}, status=self.probe_status)
 
     async def token(self, request):

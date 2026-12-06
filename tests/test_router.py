@@ -1,11 +1,14 @@
 import asyncio
+import gzip
 import json
 import socket
+from dataclasses import replace
 
 import pytest
+from aiohttp import web
 from yarl import URL
 
-from livekit_sfu_router import room_alias
+from livekit_sfu_router import Config, Router, room_alias
 from livekit_sfu_router.router import MAX_BODY_BYTES
 
 from .router_lab import EU_IP, LIVE_ALIAS, LIVE_ROOM, PREFLIGHT_HEADERS, US_IP, join, status
@@ -71,11 +74,26 @@ async def test_active_rooms_survive_restart_and_resolve_duplicates(lab):
         assert await (await join(client, ip=EU_IP, path="/get_token")).text() == "us"
         assert (await status(client, router))["pinned_room_count"] == 0
         lab.eu.rooms = [{"name": LIVE_ALIAS, "numParticipants": 1}]
+        lab.us.rooms[0]["num_participants"] = 9999
         await router.probe_all()
-        assert await (await join(client)).text() == "eu"  # Equal counts: default wins.
-        lab.us.rooms[0]["num_participants"] = 2
+        assert await (await join(client)).text() == "eu"
+        lab.eu.rooms[0]["numParticipants"] = 0
         await router.probe_all()
         assert await (await join(client, ip=EU_IP)).text() == "us"
+
+
+def test_active_owner_ranks_multiple_non_default_regions(lab):
+    eu, us = lab.regions
+    router = Router(Config((eu, us, replace(us, name="ca"))))
+    for state, count in zip(router.regions.values(), (0, 3, 5), strict=True):
+        state.livekit_ok = True
+        state.active_rooms[LIVE_ALIAS] = count
+    assert router.active_owner(LIVE_ALIAS) is router.regions["ca"]
+    router.regions["ca"].active_rooms[LIVE_ALIAS] = 3
+    assert router.active_owner(LIVE_ALIAS) is router.regions["us"]
+    router.default.active_rooms[LIVE_ALIAS] = 1
+    router.default.livekit_ok = False
+    assert router.active_owner(LIVE_ALIAS) is router.regions["us"]
 
 
 async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
@@ -99,12 +117,32 @@ async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
             second = asyncio.create_task(join(client, ip=EU_IP, path="/get_token"))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(second_reached_eu.wait(), 0.1)
+            assert router._locks[LIVE_ALIAS][1] == 2
         finally:
             release.set()
             responses = await asyncio.gather(first, *([second] if second else []))
         assert [await response.text() for response in responses] == ["us", "us"]
         assert not lab.eu.calls
-        assert not router.locks
+        assert len(router._locks) == 0
+
+
+async def test_cancelled_waiter_releases_room_lock(lab):
+    started = asyncio.Event()
+    async with lab.router() as (_, router):
+
+        async def wait_for_lock():
+            started.set()
+            async with router._room_lock(LIVE_ALIAS):
+                pytest.fail("cancelled waiter acquired the lock")
+
+        async with router._room_lock(LIVE_ALIAS):
+            waiter = asyncio.create_task(wait_for_lock())
+            await started.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert router._locks[LIVE_ALIAS][1] == 1
+        assert not router._locks
 
 
 async def test_observed_room_joins_overlap_upstream(lab):
@@ -146,6 +184,19 @@ async def test_expired_pin_allows_new_placement(lab):
         await asyncio.sleep(0.03)
         assert (await status(client, router))["pinned_room_count"] == 0
         assert await (await join(client, ip=EU_IP)).text() == "eu"
+
+
+async def test_pin_cache_prunes_expired_and_evicts_oldest_at_capacity(lab, monkeypatch):
+    monkeypatch.setattr("livekit_sfu_router.router.DEFAULT_MAX_PINS", 2)
+    async with lab.router(probe_interval=60) as (client, router):
+        assert await (await join(client)).text() == "us"
+        router.pins[LIVE_ALIAS] = (router.pins[LIVE_ALIAS][0], 0)
+        aliases = []
+        for index in range(3):
+            room = f"!new{index}:example.org"
+            assert await (await join(client, room)).text() == "us"
+            aliases.append(room_alias("/sfu/get", json.dumps({"room": room}).encode()))
+            assert list(router.pins) == aliases[-2:]
 
 
 async def test_observation_retires_pin_even_before_participants_join(lab):
@@ -231,8 +282,8 @@ async def test_initial_probes_run_in_parallel_and_time_out(lab):
         arrived.set()
         await release.wait()
 
-    lab.eu.probe_hook = lambda: hold_probe(eu_arrived)
-    lab.us.probe_hook = lambda: hold_probe(us_arrived)
+    lab.eu.probe_hook = lambda _: hold_probe(eu_arrived)
+    lab.us.probe_hook = lambda _: hold_probe(us_arrived)
 
     async def boot_and_check():
         async with lab.router(probe_timeout=0.3, geoip_db_path="") as (client, router):
@@ -273,6 +324,41 @@ async def test_probe_failure_threshold_ignores_unhealthy_pins(lab):
         assert not us["livekit_ok"] and us["consecutive_failures"] == 2
         assert us["last_error"] == "ListRooms HTTP 503"
         assert await (await join(client)).text() == "eu"
+
+
+@pytest.mark.parametrize("mode", ["at-limit", "oversized", "gzip"])
+async def test_list_rooms_requires_bounded_uncompressed_body(lab, monkeypatch, caplog, mode):
+    body = json.dumps({"rooms": [{"name": LIVE_ALIAS, "numParticipants": 1}]}).encode().ljust(128)
+    monkeypatch.setattr("livekit_sfu_router.router.DEFAULT_MAX_LIST_ROOMS_BYTES", len(body))
+    encodings = []
+
+    async def probe(request):
+        encodings.append(request.headers.get("Accept-Encoding"))
+        if mode == "gzip":
+            return web.Response(
+                body=gzip.compress(body),
+                headers={"Content-Encoding": "gzip"},
+                content_type="application/json",
+            )
+        response = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await response.prepare(request)
+        await response.write(body)
+        if mode == "oversized":
+            await asyncio.sleep(0)
+            await response.write(b" ")
+        return response
+
+    lab.us.probe_hook = probe
+    async with lab.router() as (client, router):
+        accepted = mode == "at-limit"
+        assert await (await join(client)).text() == ("us" if accepted else "eu")
+        us = router.regions["us"]
+        assert us.livekit_ok == accepted
+        assert us.active_rooms == ({LIVE_ALIAS: 1} if accepted else {})
+        if mode == "oversized":
+            assert us.last_error == "ListRooms response too large"
+            assert "ListRooms response too large from us" in caplog.text
+        assert encodings == ["identity"]
 
 
 @pytest.mark.parametrize("failure", [500, None, "timeout"])

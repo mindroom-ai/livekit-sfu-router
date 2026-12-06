@@ -14,9 +14,12 @@ well-known configuration.
   `/healthz`, and an optional media TCP endpoint. Issuer health takes effect
   immediately; inventory and media probes use the configured failure threshold.
 - A room in reachable inventory stays on its owner, even when that owner's issuer
-  cannot mint a token. If multiple SFUs report it, the highest participant count
-  wins, with the default winning ties. During a media TCP outage, only occupied
-  rooms stay on that SFU. Unreachable LiveKit inventory does not hold rooms there.
+  cannot mint a token. An occupied room on the default SFU cannot be overridden by
+  a higher count from another SFU. Otherwise the highest count wins, with ties
+  going to the default, then to the first region in configuration order. During a
+  media TCP outage, only occupied rooms stay on that SFU. Unreachable LiveKit
+  inventory does not hold rooms there. `ListRooms` responses are read without
+  decompression and capped at 1 MiB.
 - For a new room, pick the nearest ready region below its participant limit using
   the optional GeoIP database. With no location, prefer the default, then the
   first eligible region. If all ready regions are full, use the default if ready,
@@ -24,7 +27,8 @@ well-known configuration.
 - On an initial token request, a `5xx` from a non-default issuer can be retried
   once at the ready default, provided no inventory owner has appeared. A `2xx`
   pins the room until inventory takes over, the pin expires, or its region stops
-  being ready. A `5xx` on a still-valid pin returns `503` without issuing a
+  being ready. At the 10,000-pin limit, new pins evict the oldest after expired
+  pins are removed. A `5xx` on a still-valid pin returns `503` without issuing a
   token elsewhere. Client errors are never retried.
 
 Only trust `X-Real-Ip` from your own reverse proxy: bind the router to a private
@@ -134,9 +138,10 @@ services.livekit-sfu-router = {
 Use a quoted runtime path for `keyFile`, not a Nix path to plaintext. Systemd
 loads each key via `LoadCredential`; generated JSON contains runtime credential
 paths only. Add encrypted secret sources to `extraRestartTriggers` if rotations
-should restart the router. The module enables DB-IP Lite GeoIP by default; set
-`geoipDbPath = null` to disable it. The flake also exposes `packages.<system>.default`
-and `devShells.<system>.default` for x86_64 Linux, ARM Linux, and Apple Silicon.
+should restart the router. The service's `memoryMax` defaults to `"256M"`.
+The module enables DB-IP Lite GeoIP by default; set `geoipDbPath = null` to
+disable it. The flake also exposes `packages.<system>.default` and
+`devShells.<system>.default` for x86_64 Linux, ARM Linux, and Apple Silicon.
 
 ## License
 

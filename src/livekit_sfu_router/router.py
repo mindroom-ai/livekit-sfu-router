@@ -8,13 +8,13 @@ import json
 import logging
 import os
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from math import cos, radians, sin
 from pathlib import Path
-from weakref import WeakValueDictionary
 
 import aiohttp
 import jwt
@@ -28,6 +28,8 @@ from .config import Config, Region
 LOG = logging.getLogger("livekit-sfu-router")
 LIST_ROOMS_PATH = "/twirp/livekit.RoomService/ListRooms"
 MAX_BODY_BYTES = 64 * 1024
+DEFAULT_MAX_LIST_ROOMS_BYTES = 1024 * 1024
+DEFAULT_MAX_PINS = 10_000
 ERROR_CORS_HEADERS = {"Access-Control-Allow-Origin": "*", "Vary": "Origin"}
 REQUEST_HEADERS = ("Content-Type", "Authorization", "Origin", "Accept", "User-Agent")
 PREFLIGHT_HEADERS = ("Access-Control-Request-Method", "Access-Control-Request-Headers")
@@ -152,9 +154,8 @@ class Router:
             r.name: RegionState(r, media_ok=r.media_tcp_host is None) for r in config.regions
         }
         self.default = next(r for r in self.regions.values() if r.config.default)
-        self.pins: dict[str, tuple[RegionState, float]] = {}
-        # Waiters hold strong references until they finish; idle locks disappear.
-        self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self.pins: OrderedDict[str, tuple[RegionState, float]] = OrderedDict()
+        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self.status_port = config.status_listen_port
 
     async def lifecycle(self, _app: web.Application) -> AsyncIterator[None]:
@@ -191,19 +192,31 @@ class Router:
         token = list_rooms_token(region.key_file)
         async with self.session.post(
             region.livekit_http_url.rstrip("/") + LIST_ROOMS_PATH,
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"},
             json={},
             allow_redirects=False,
+            auto_decompress=False,
             timeout=aiohttp.ClientTimeout(total=None),
         ) as response:
             if response.status != 200:
                 raise ProbeError(f"ListRooms HTTP {response.status}")
-            rooms = (await response.json()).get("rooms", [])
+            limit = DEFAULT_MAX_LIST_ROOMS_BYTES
+            raw = bytearray()
+            # read(n) can return a short chunk even before EOF.
+            while chunk := await response.content.read(limit + 1 - len(raw)):
+                raw.extend(chunk)
+                if len(raw) > limit:
+                    LOG.warning("ListRooms response too large from %s", region.name)
+                    raise ProbeError("ListRooms response too large")
+        data = json.loads(raw)
+        rooms = data.get("rooms", []) if isinstance(data, dict) else None
         if not isinstance(rooms, list):
             raise ProbeError("Invalid ListRooms response")
         active = {}
         for room in rooms:
-            name = room["name"]
+            if not isinstance(room, dict):
+                raise ProbeError("Invalid ListRooms response")
+            name = room.get("name")
             count = room.get("num_participants", room.get("numParticipants", 0))
             if not isinstance(name, str) or type(count) is not int or count < 0:
                 raise ProbeError("Invalid ListRooms response")
@@ -285,11 +298,38 @@ class Router:
 
     def prune_pins(self) -> None:
         now = time.monotonic()
-        self.pins = {
-            alias: (region, deadline)
+        self.pins = OrderedDict(
+            (alias, (region, deadline))
             for alias, (region, deadline) in self.pins.items()
             if deadline > now and region.ready and self.active_owner(alias) is None
-        }
+        )
+
+    def _pin_room(self, alias: str, region: RegionState) -> None:
+        ttl = self.config.room_cache_ttl
+        if not ttl:
+            return
+        now = time.monotonic()
+        # All pins have the same TTL and aren't refreshed, so oldest expires first.
+        while self.pins and next(iter(self.pins.values()))[1] <= now:
+            self.pins.popitem(last=False)
+        if len(self.pins) >= DEFAULT_MAX_PINS:
+            self.pins.popitem(last=False)
+        self.pins[alias] = (region, now + ttl)
+
+    @asynccontextmanager
+    async def _room_lock(self, alias: str) -> AsyncIterator[None]:
+        entry = self._locks.get(alias)
+        lock, users = entry if entry is not None else (asyncio.Lock(), 0)
+        self._locks[alias] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            _, users = self._locks[alias]
+            if users == 1:
+                del self._locks[alias]
+            else:
+                self._locks[alias] = (lock, users - 1)
 
     def coordinates(self, request: web.Request) -> tuple[float, float] | None:
         if self.geoip is None:
@@ -312,6 +352,9 @@ class Router:
 
     def active_owner(self, alias: str) -> RegionState | None:
         # Signaling shares ListRooms' HTTPS endpoint. Stale inventory must not trap rooms.
+        # Remote participant counts must never override a call active on the default SFU.
+        if self.default.livekit_ok and self.default.active_rooms.get(alias, 0) > 0:
+            return self.default
         # A media outage keeps occupied calls sticky, but not empty rooms.
         owners = (
             r
@@ -374,7 +417,7 @@ class Router:
         if alias is None:
             return await self.forward(self.fallback_issuer(), request, body)
         if (owner := self.active_owner(alias)) is None:
-            async with self.locks.setdefault(alias, asyncio.Lock()):
+            async with self._room_lock(alias):
                 if (owner := self.active_owner(alias)) is None:
                     return await self.place_room(alias, request, body)
         # Inventory owns the room even when its issuer cannot mint tokens.
@@ -414,8 +457,13 @@ class Router:
                 region = self.default
                 response = await self.forward(region, request, body)
         # Bridge initial creation until ListRooms sees it, without renewing the pin on joins.
-        if 200 <= response.status < 300 and region.ready and self.active_owner(alias) is None:
-            self.pins.setdefault(alias, (region, time.monotonic() + self.config.room_cache_ttl))
+        if (
+            not pinned
+            and 200 <= response.status < 300
+            and region.ready
+            and self.active_owner(alias) is None
+        ):
+            self._pin_room(alias, region)
         return response
 
     async def fallback(self, request: web.Request) -> web.Response:
