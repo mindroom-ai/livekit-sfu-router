@@ -117,32 +117,12 @@ async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
             second = asyncio.create_task(join(client, ip=EU_IP, path="/get_token"))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(second_reached_eu.wait(), 0.1)
-            assert router._locks[LIVE_ALIAS][1] == 2
         finally:
             release.set()
             responses = await asyncio.gather(first, *([second] if second else []))
         assert [await response.text() for response in responses] == ["us", "us"]
         assert not lab.eu.calls
         assert len(router._locks) == 0
-
-
-async def test_cancelled_waiter_releases_room_lock(lab):
-    started = asyncio.Event()
-    async with lab.router() as (_, router):
-
-        async def wait_for_lock():
-            started.set()
-            async with router._room_lock(LIVE_ALIAS):
-                pytest.fail("cancelled waiter acquired the lock")
-
-        async with router._room_lock(LIVE_ALIAS):
-            waiter = asyncio.create_task(wait_for_lock())
-            await started.wait()
-            waiter.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiter
-            assert router._locks[LIVE_ALIAS][1] == 1
-        assert not router._locks
 
 
 async def test_observed_room_joins_overlap_upstream(lab):
@@ -187,7 +167,7 @@ async def test_expired_pin_allows_new_placement(lab):
 
 
 async def test_pin_cache_prunes_expired_and_evicts_oldest_at_capacity(lab, monkeypatch):
-    monkeypatch.setattr("livekit_sfu_router.router.DEFAULT_MAX_PINS", 2)
+    monkeypatch.setattr("livekit_sfu_router.router.MAX_PINS", 2)
     async with lab.router(probe_interval=60) as (client, router):
         assert await (await join(client)).text() == "us"
         router.pins[LIVE_ALIAS] = (router.pins[LIVE_ALIAS][0], 0)
@@ -326,10 +306,32 @@ async def test_probe_failure_threshold_ignores_unhealthy_pins(lab):
         assert await (await join(client)).text() == "eu"
 
 
+@pytest.mark.parametrize("content_type", ["application/json", "application/vnd.livekit+json"])
+async def test_non_json_list_rooms_probe_preserves_inventory(lab, content_type):
+    async def live_inventory(_):
+        return web.json_response(
+            {"rooms": [{"name": LIVE_ALIAS, "numParticipants": 1}]}, content_type=content_type
+        )
+
+    async def wrong_type(_):
+        return web.Response(text="{}")
+
+    lab.us.probe_hook = live_inventory
+    async with lab.router(probe_interval=60) as (client, router):
+        us = router.regions["us"]
+        assert us.active_rooms == {LIVE_ALIAS: 1}
+        lab.us.probe_hook = wrong_type
+        await router.probe_all()
+        assert us.livekit_ok and us.consecutive_failures == 1
+        assert us.last_error == "Invalid ListRooms content type"
+        assert us.active_rooms == {LIVE_ALIAS: 1}
+        assert await (await join(client, ip=EU_IP)).text() == "us"
+
+
 @pytest.mark.parametrize("mode", ["at-limit", "oversized", "gzip"])
 async def test_list_rooms_requires_bounded_uncompressed_body(lab, monkeypatch, caplog, mode):
     body = json.dumps({"rooms": [{"name": LIVE_ALIAS, "numParticipants": 1}]}).encode().ljust(128)
-    monkeypatch.setattr("livekit_sfu_router.router.DEFAULT_MAX_LIST_ROOMS_BYTES", len(body))
+    monkeypatch.setattr("livekit_sfu_router.router.MAX_LIST_ROOMS_BYTES", len(body))
     encodings = []
 
     async def probe(request):

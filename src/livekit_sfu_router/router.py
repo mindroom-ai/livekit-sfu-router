@@ -10,26 +10,28 @@ import os
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from math import cos, radians, sin
-from pathlib import Path
+from weakref import WeakValueDictionary
 
 import aiohttp
-import jwt
 import maxminddb
 from aiohttp import web
 from multidict import CIMultiDict
 from yarl import URL
 
 from .config import Config, Region
+from .livekit import ProbeError as ProbeError
+from .livekit import list_rooms_token as list_rooms_token
+from .livekit import parse_list_rooms
 
 LOG = logging.getLogger("livekit-sfu-router")
 LIST_ROOMS_PATH = "/twirp/livekit.RoomService/ListRooms"
 MAX_BODY_BYTES = 64 * 1024
-DEFAULT_MAX_LIST_ROOMS_BYTES = 1024 * 1024
-DEFAULT_MAX_PINS = 10_000
+MAX_LIST_ROOMS_BYTES = 1024 * 1024
+MAX_PINS = 10_000
 ERROR_CORS_HEADERS = {"Access-Control-Allow-Origin": "*", "Vary": "Origin"}
 REQUEST_HEADERS = ("Content-Type", "Authorization", "Origin", "Accept", "User-Agent")
 PREFLIGHT_HEADERS = ("Access-Control-Request-Method", "Access-Control-Request-Headers")
@@ -76,10 +78,6 @@ class RegionState:
         )
 
 
-class ProbeError(Exception):
-    pass
-
-
 def _ensure_error_cors(response: web.Response) -> web.Response:
     if 500 <= response.status < 600 and "Access-Control-Allow-Origin" not in response.headers:
         for name, value in ERROR_CORS_HEADERS.items():
@@ -101,21 +99,6 @@ async def read_body(request: web.Request) -> bytes:
                 max_size=MAX_BODY_BYTES, actual_size=len(body), headers=ERROR_CORS_HEADERS
             )
     return bytes(body)
-
-
-def list_rooms_token(key_file: str | Path) -> str:
-    with Path(key_file).open(encoding="utf-8") as keys:
-        for raw in keys:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, _, secret = (part.strip() for part in line.partition(":"))
-            if key and secret:
-                now = int(time.time())
-                claims = {"iss": key, "nbf": now - 5, "exp": now + 30, "video": {"roomList": True}}
-                return jwt.encode(claims, secret, algorithm="HS256")
-            break
-    raise ProbeError("Invalid LiveKit key file")
 
 
 def room_alias(path: str, raw_body: bytes) -> str | None:
@@ -155,7 +138,8 @@ class Router:
         }
         self.default = next(r for r in self.regions.values() if r.config.default)
         self.pins: OrderedDict[str, tuple[RegionState, float]] = OrderedDict()
-        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        # Holders and waiters keep the lock alive; the map doesn't retain idle locks.
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.status_port = config.status_listen_port
 
     async def lifecycle(self, _app: web.Application) -> AsyncIterator[None]:
@@ -200,7 +184,10 @@ class Router:
         ) as response:
             if response.status != 200:
                 raise ProbeError(f"ListRooms HTTP {response.status}")
-            limit = DEFAULT_MAX_LIST_ROOMS_BYTES
+            content_type = response.content_type
+            if content_type != "application/json" and not content_type.endswith("+json"):
+                raise ProbeError("Invalid ListRooms content type")
+            limit = MAX_LIST_ROOMS_BYTES
             raw = bytearray()
             # read(n) can return a short chunk even before EOF.
             while chunk := await response.content.read(limit + 1 - len(raw)):
@@ -208,20 +195,7 @@ class Router:
                 if len(raw) > limit:
                     LOG.warning("ListRooms response too large from %s", region.name)
                     raise ProbeError("ListRooms response too large")
-        data = json.loads(raw)
-        rooms = data.get("rooms", []) if isinstance(data, dict) else None
-        if not isinstance(rooms, list):
-            raise ProbeError("Invalid ListRooms response")
-        active = {}
-        for room in rooms:
-            if not isinstance(room, dict):
-                raise ProbeError("Invalid ListRooms response")
-            name = room.get("name")
-            count = room.get("num_participants", room.get("numParticipants", 0))
-            if not isinstance(name, str) or type(count) is not int or count < 0:
-                raise ProbeError("Invalid ListRooms response")
-            active[name] = count
-        return active
+        return parse_list_rooms(raw)
 
     async def check_jwt(self, region: Region) -> None:
         async with self.session.get(
@@ -312,24 +286,9 @@ class Router:
         # All pins have the same TTL and aren't refreshed, so oldest expires first.
         while self.pins and next(iter(self.pins.values()))[1] <= now:
             self.pins.popitem(last=False)
-        if len(self.pins) >= DEFAULT_MAX_PINS:
+        if len(self.pins) >= MAX_PINS:
             self.pins.popitem(last=False)
         self.pins[alias] = (region, now + ttl)
-
-    @asynccontextmanager
-    async def _room_lock(self, alias: str) -> AsyncIterator[None]:
-        entry = self._locks.get(alias)
-        lock, users = entry if entry is not None else (asyncio.Lock(), 0)
-        self._locks[alias] = (lock, users + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            _, users = self._locks[alias]
-            if users == 1:
-                del self._locks[alias]
-            else:
-                self._locks[alias] = (lock, users - 1)
 
     def coordinates(self, request: web.Request) -> tuple[float, float] | None:
         if self.geoip is None:
@@ -417,7 +376,7 @@ class Router:
         if alias is None:
             return await self.forward(self.fallback_issuer(), request, body)
         if (owner := self.active_owner(alias)) is None:
-            async with self._room_lock(alias):
+            async with self._locks.setdefault(alias, asyncio.Lock()):
                 if (owner := self.active_owner(alias)) is None:
                     return await self.place_room(alias, request, body)
         # Inventory owns the room even when its issuer cannot mint tokens.
