@@ -32,6 +32,7 @@ LIST_ROOMS_PATH = "/twirp/livekit.RoomService/ListRooms"
 MAX_BODY_BYTES = 64 * 1024
 MAX_LIST_ROOMS_BYTES = 1024 * 1024
 MAX_PINS = 10_000
+_GO_JSON_ESCAPES = str.maketrans({char: rf"\u{ord(char):04x}" for char in "&<>\u2028\u2029"})
 ERROR_CORS_HEADERS = {"Access-Control-Allow-Origin": "*", "Vary": "Origin"}
 REQUEST_HEADERS = ("Content-Type", "Authorization", "Origin", "Accept", "User-Agent")
 PREFLIGHT_HEADERS = ("Access-Control-Request-Method", "Access-Control-Request-Headers")
@@ -112,11 +113,9 @@ def room_alias(path: str, raw_body: bytes) -> str | None:
             else (body.get("room_id"), body.get("slot_id"))
         )
         if isinstance(room_id, str) and room_id and isinstance(slot_id, str) and slot_id:
-            # MSC4195 hash derivation, as used by lk-jwt-service v0.9.0.
-            payload = json.dumps(
-                [room_id, slot_id], ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
-            digest = hashlib.sha256(payload).digest()
+            # Match lk-jwt-service's Go json.Marshal bytes, preserving literal backslashes.
+            payload = json.dumps([room_id, slot_id], ensure_ascii=False, separators=(",", ":"))
+            digest = hashlib.sha256(payload.translate(_GO_JSON_ESCAPES).encode("utf-8")).digest()
             return base64.b64encode(digest).decode("ascii").rstrip("=")
     except (ValueError, RecursionError):
         pass

@@ -3,6 +3,7 @@ import gzip
 import json
 import socket
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -14,20 +15,28 @@ from livekit_sfu_router.router import MAX_BODY_BYTES
 from .router_lab import EU_IP, LIVE_ALIAS, LIVE_ROOM, PREFLIGHT_HEADERS, US_IP, join, status
 from .router_lab import lab as lab
 
+ROOM_ALIAS_VECTORS = json.loads(
+    (Path(__file__).parent / "fixtures" / "room_aliases.json").read_text(encoding="utf-8")
+)
+
 
 @pytest.mark.parametrize(
     ("path", "payload", "alias"),
     [
         (
             "/sfu/get",
-            {"room": "!雪:example.org", "room_id": "ignored", "slot_id": "ignored"},
-            "FyIaz1+PfVOcFN9I/r7TB2jFa6JS8UyTg/h2VTYC8RA",
+            {
+                "room": ROOM_ALIAS_VECTORS["legacy"]["request"]["room_id"],
+                "room_id": "ignored",
+                "slot_id": "ignored",
+            },
+            ROOM_ALIAS_VECTORS["legacy"]["alias"],
         ),
         # MSC4195 upstream test vector.
         (
             "/get_token",
-            {"room_id": "!roomid:example.com", "slot_id": "slot1234"},
-            "O8437W3+jmzMVjoIP3tNwbm+XxHQk2iKpOA7aqw3qSc",
+            ROOM_ALIAS_VECTORS["ordinary"]["request"],
+            ROOM_ALIAS_VECTORS["ordinary"]["alias"],
         ),
         ("/get_token", {"room": LIVE_ROOM, "slot_id": "m.call#ROOM"}, None),
         ("/get_token", {"room_id": LIVE_ROOM}, None),
@@ -80,6 +89,23 @@ async def test_active_rooms_survive_restart_and_resolve_duplicates(lab):
         lab.eu.rooms[0]["numParticipants"] = 0
         await router.probe_all()
         assert await (await join(client, ip=EU_IP)).text() == "us"
+
+
+async def test_get_token_routes_uncommon_slot_to_occupied_owner(lab):
+    # Use the room claim minted by lk-jwt-service at 36396965d199, not room_alias().
+    vector = ROOM_ALIAS_VECTORS["uncommon"]
+    lab.us.rooms = [{"name": vector["alias"], "numParticipants": 1}]
+    body = json.dumps(vector["request"], ensure_ascii=False, indent=2).encode()
+    async with lab.router() as (client, _):
+        response = await client.post(
+            "/get_token",
+            data=body,
+            headers={"Content-Type": "application/json", "X-Real-Ip": EU_IP},
+        )
+        assert response.status == 200
+        assert await response.text() == "us"
+        assert not lab.eu.calls
+        assert [call[3] for call in lab.us.calls] == [body]
 
 
 def test_active_owner_ranks_multiple_non_default_regions(lab):

@@ -1,0 +1,17 @@
+{
+  "ordinary": {
+    "request": {"room_id": "!roomid:example.com", "slot_id": "slot1234"},
+    "alias": "O8437W3+jmzMVjoIP3tNwbm+XxHQk2iKpOA7aqw3qSc"
+  },
+  "uncommon": {
+    "request": {
+      "room_id": "!uncommon:example.org",
+      "slot_id": "stage&<>\u2028\u2029 literal \\u0026 e\u0301 \u96ea \""
+    },
+    "alias": "faEUM+NxVIf373CuXP6M+RrEykzW4GjU2zgG+vQ4Xos"
+  },
+  "legacy": {
+    "request": {"room_id": "!\u96ea:example.org", "slot_id": "m.call#ROOM"},
+    "alias": "FyIaz1+PfVOcFN9I/r7TB2jFa6JS8UyTg/h2VTYC8RA"
+  }
+}

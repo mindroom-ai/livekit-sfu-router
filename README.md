@@ -45,12 +45,11 @@ the socket peer address.
 | `GET /healthz` | `200` if any region is ready; otherwise `503`. Returns per-region health flags. |
 | `GET /status` | Separate loopback listener. Includes inventory counts, probe errors and pin counts, but no room identifiers. |
 
-The alias matches MSC4195 and `lk-jwt-service` v0.9.0. Requests that lack a
-recognizable alias and CORS `OPTIONS` requests go to the default healthy issuer,
-or another healthy issuer if the default is unhealthy. If all issuers are
-unhealthy, these requests go to the default. Forwarding caps request bodies at
-64 KiB, permits only selected request headers, and strips hop-by-hop response
-headers. `/delegate_delayed_leave` and `/sfu_webhook` are not proxied.
+The MSC4195 alias hashes the same compact Go JSON as `lk-jwt-service` v0.9.0, including escapes for `&`, `<`, `>`, U+2028, and U+2029.
+Requests that lack a recognizable alias and CORS `OPTIONS` requests go to the default healthy issuer, or another healthy issuer if the default is unhealthy.
+If all issuers are unhealthy, these requests go to the default.
+Forwarding caps request bodies at 64 KiB, permits only selected request headers, and strips hop-by-hop response headers.
+`/delegate_delayed_leave` and `/sfu_webhook` are not proxied.
 
 ## Configuration
 
