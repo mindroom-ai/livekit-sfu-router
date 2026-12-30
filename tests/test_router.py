@@ -3,6 +3,7 @@ import gzip
 import json
 import socket
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -14,26 +15,45 @@ from livekit_sfu_router.router import MAX_BODY_BYTES
 from .router_lab import EU_IP, LIVE_ALIAS, LIVE_ROOM, PREFLIGHT_HEADERS, US_IP, join, status
 from .router_lab import lab as lab
 
+ROOM_ALIAS_VECTORS = json.loads(
+    (Path(__file__).parent / "fixtures" / "room_aliases.json").read_text(encoding="utf-8")
+)
+UNCOMMON = ROOM_ALIAS_VECTORS["uncommon"]
+UNCOMMON_BODY = json.dumps(UNCOMMON["request"], ensure_ascii=False, indent=2).encode()
+
+
+async def join_uncommon(client, ip=EU_IP):
+    return await client.post(
+        "/get_token",
+        data=UNCOMMON_BODY,
+        headers={"Content-Type": "application/json", "X-Real-Ip": ip},
+    )
+
 
 @pytest.mark.parametrize(
     ("path", "payload", "alias"),
     [
         (
             "/sfu/get",
-            {"room": "!雪:example.org", "room_id": "ignored", "slot_id": "ignored"},
-            "FyIaz1+PfVOcFN9I/r7TB2jFa6JS8UyTg/h2VTYC8RA",
+            {
+                "room": ROOM_ALIAS_VECTORS["legacy"]["request"]["room_id"],
+                "room_id": "ignored",
+                "slot_id": "ignored",
+            },
+            ROOM_ALIAS_VECTORS["legacy"]["alias"],
         ),
         # MSC4195 upstream test vector.
         (
             "/get_token",
-            {"room_id": "!roomid:example.com", "slot_id": "slot1234"},
-            "O8437W3+jmzMVjoIP3tNwbm+XxHQk2iKpOA7aqw3qSc",
+            ROOM_ALIAS_VECTORS["ordinary"]["request"],
+            ROOM_ALIAS_VECTORS["ordinary"]["alias"],
         ),
+        ("/get_token", UNCOMMON["request"], UNCOMMON["alias"]),
         ("/get_token", {"room": LIVE_ROOM, "slot_id": "m.call#ROOM"}, None),
         ("/get_token", {"room_id": LIVE_ROOM}, None),
     ],
 )
-def test_v090_room_alias(path, payload, alias):
+def test_room_alias_matches_upstream(path, payload, alias):
     assert room_alias(path, json.dumps(payload).encode()) == alias
 
 
@@ -80,6 +100,54 @@ async def test_active_rooms_survive_restart_and_resolve_duplicates(lab):
         lab.eu.rooms[0]["numParticipants"] = 0
         await router.probe_all()
         assert await (await join(client, ip=EU_IP)).text() == "us"
+
+
+@pytest.mark.parametrize(("occupied", "empty"), [("alias", "go_alias"), ("go_alias", "alias")])
+async def test_uncommon_slot_routes_to_occupied_owner(lab, occupied, empty):
+    # Use the Rust v0.9.0 and Go 36396965d199 vectors, not room_alias().
+    lab.eu.rooms = [{"name": UNCOMMON[empty], "numParticipants": 0}]
+    lab.us.rooms = [*lab.eu.rooms, {"name": UNCOMMON[occupied], "numParticipants": 2}]
+    async with lab.router() as (client, router):
+        response = await join_uncommon(client)
+        assert response.status == 200
+        assert await response.text() == "us"
+        assert [call[3] for call in lab.us.calls] == [UNCOMMON_BODY]
+
+        lab.us.jwt_health_status = 503
+        await router.probe_all()
+        assert (await join_uncommon(client)).status == 503
+        assert not lab.eu.calls
+        assert len(lab.us.calls) == 1
+
+
+async def test_uncommon_slot_go_inventory_retires_pin(lab):
+    async with lab.router(probe_interval=60) as (client, router):
+        assert await (await join_uncommon(client, US_IP)).text() == "us"
+        assert await (await join_uncommon(client)).text() == "us"
+        assert len(router.pins) == 1
+
+        lab.us.rooms = [{"name": UNCOMMON["go_alias"], "numParticipants": 0}]
+        await router.probe_all()
+        assert not router.pins
+        assert await (await join_uncommon(client)).text() == "us"
+        lab.us.rooms.clear()
+        await router.probe_all()
+        assert await (await join_uncommon(client)).text() == "eu"
+
+
+@pytest.mark.parametrize("upstream_status", [200, 500])
+async def test_uncommon_slot_rechecks_inventory_after_forward(lab, upstream_status):
+    async with lab.router(probe_interval=60) as (client, router):
+
+        async def observe():
+            lab.us.rooms = [{"name": UNCOMMON["go_alias"], "numParticipants": 2}]
+            await router.probe_all()
+
+        lab.us.jwt_hook = observe
+        lab.us.jwt_status = upstream_status
+        assert (await join_uncommon(client, US_IP)).status == upstream_status
+        assert not lab.eu.calls
+        assert not router.pins
 
 
 def test_active_owner_ranks_multiple_non_default_regions(lab):

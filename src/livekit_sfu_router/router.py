@@ -32,6 +32,7 @@ LIST_ROOMS_PATH = "/twirp/livekit.RoomService/ListRooms"
 MAX_BODY_BYTES = 64 * 1024
 MAX_LIST_ROOMS_BYTES = 1024 * 1024
 MAX_PINS = 10_000
+_GO_JSON_ESCAPES = str.maketrans({char: rf"\u{ord(char):04x}" for char in "&<>\u2028\u2029"})
 ERROR_CORS_HEADERS = {"Access-Control-Allow-Origin": "*", "Vary": "Origin"}
 REQUEST_HEADERS = ("Content-Type", "Authorization", "Origin", "Accept", "User-Agent")
 PREFLIGHT_HEADERS = ("Access-Control-Request-Method", "Access-Control-Request-Headers")
@@ -49,6 +50,9 @@ HOP_BY_HOP = frozenset(
         "upgrade",
     ]
 )
+
+# One placement key per request room, with both inventory names only when they differ.
+type _RoomKey = str | tuple[str, str]
 
 
 @dataclass
@@ -101,7 +105,12 @@ async def read_body(request: web.Request) -> bytes:
     return bytes(body)
 
 
-def room_alias(path: str, raw_body: bytes) -> str | None:
+def _hash_alias(payload: str) -> str:
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    return base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _room_key(path: str, raw_body: bytes) -> _RoomKey | None:
     try:
         body = json.loads(raw_body)
         if not isinstance(body, dict):
@@ -112,15 +121,20 @@ def room_alias(path: str, raw_body: bytes) -> str | None:
             else (body.get("room_id"), body.get("slot_id"))
         )
         if isinstance(room_id, str) and room_id and isinstance(slot_id, str) and slot_id:
-            # MSC4195 hash derivation, as used by lk-jwt-service v0.9.0.
-            payload = json.dumps(
-                [room_id, slot_id], ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
-            digest = hashlib.sha256(payload).digest()
-            return base64.b64encode(digest).decode("ascii").rstrip("=")
+            # Rust serde_json uses compact UTF-8; Go json.Marshal adds these escapes.
+            payload = json.dumps([room_id, slot_id], ensure_ascii=False, separators=(",", ":"))
+            native = _hash_alias(payload)
+            go_payload = payload.translate(_GO_JSON_ESCAPES)
+            return native if payload == go_payload else (native, _hash_alias(go_payload))
     except (ValueError, RecursionError):
         pass
     return None
+
+
+def room_alias(path: str, raw_body: bytes) -> str | None:
+    """Return the upstream Rust issuer's alias for a recognized room."""
+    key = _room_key(path, raw_body)
+    return key[0] if isinstance(key, tuple) else key
 
 
 def haversine(lat: float, lon: float, region: Region) -> float:
@@ -137,9 +151,9 @@ class Router:
             r.name: RegionState(r, media_ok=r.media_tcp_host is None) for r in config.regions
         }
         self.default = next(r for r in self.regions.values() if r.config.default)
-        self.pins: OrderedDict[str, tuple[RegionState, float]] = OrderedDict()
+        self.pins: OrderedDict[_RoomKey, tuple[RegionState, float]] = OrderedDict()
         # Holders and waiters keep the lock alive; the map doesn't retain idle locks.
-        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._locks: WeakValueDictionary[_RoomKey, asyncio.Lock] = WeakValueDictionary()
         self.status_port = config.status_listen_port
 
     async def lifecycle(self, _app: web.Application) -> AsyncIterator[None]:
@@ -278,7 +292,7 @@ class Router:
             if deadline > now and region.ready and self.active_owner(alias) is None
         )
 
-    def _pin_room(self, alias: str, region: RegionState) -> None:
+    def _pin_room(self, alias: _RoomKey, region: RegionState) -> None:
         ttl = self.config.room_cache_ttl
         if not ttl:
             return
@@ -309,20 +323,23 @@ class Router:
             return lat, lon
         return None
 
-    def active_owner(self, alias: str) -> RegionState | None:
+    def active_owner(self, alias: _RoomKey) -> RegionState | None:
         # Signaling shares ListRooms' HTTPS endpoint. Stale inventory must not trap rooms.
-        # Remote participant counts must never override a call active on the default SFU.
-        if self.default.livekit_ok and self.default.active_rooms.get(alias, 0) > 0:
-            return self.default
-        # A media outage keeps occupied calls sticky, but not empty rooms.
-        owners = (
-            r
-            for r in self.regions.values()
-            if r.livekit_ok
-            and alias in r.active_rooms
-            and (r.media_ok or r.active_rooms[alias] > 0)
-        )
-        return max(owners, key=lambda r: (r.active_rooms[alias], r.config.default), default=None)
+        aliases = (alias,) if isinstance(alias, str) else alias
+        owner, best_count = None, -1
+        for region in self.regions.values():
+            if not region.livekit_ok:
+                continue
+            # Compare the largest matching count; absent (-1) is not empty (0).
+            count = max(region.active_rooms.get(name, -1) for name in aliases)
+            if count < 0 or (count == 0 and not region.media_ok):
+                continue
+            is_default = region is self.default
+            if is_default and count > 0:
+                return region
+            if count > best_count or (count == best_count and is_default):
+                owner, best_count = region, count
+        return owner
 
     def select_new_room(self, request: web.Request) -> RegionState | None:
         ready = [r for r in self.regions.values() if r.ready]
@@ -372,7 +389,7 @@ class Router:
 
     async def token(self, request: web.Request) -> web.Response:
         body = await read_body(request)
-        alias = room_alias(request.path, body)
+        alias = _room_key(request.path, body)
         if alias is None:
             return await self.forward(self.fallback_issuer(), request, body)
         if (owner := self.active_owner(alias)) is None:
@@ -387,7 +404,7 @@ class Router:
             response.set_status(503)
         return response
 
-    async def place_room(self, alias: str, request: web.Request, body: bytes) -> web.Response:
+    async def place_room(self, alias: _RoomKey, request: web.Request, body: bytes) -> web.Response:
         pin = self.pins.get(alias)
         region: RegionState | None
         if pin is not None and pin[1] > time.monotonic() and pin[0].ready:
