@@ -8,7 +8,8 @@
       "room_id": "!uncommon:example.org",
       "slot_id": "stage&<>\u2028\u2029 literal \\u0026 e\u0301 \u96ea \""
     },
-    "alias": "faEUM+NxVIf373CuXP6M+RrEykzW4GjU2zgG+vQ4Xos"
+    "alias": "19BMNMTZDpBVHdbX9toRcvx5LwHkoNBknVatzOFQTlQ",
+    "go_alias": "faEUM+NxVIf373CuXP6M+RrEykzW4GjU2zgG+vQ4Xos"
   },
   "legacy": {
     "request": {"room_id": "!\u96ea:example.org", "slot_id": "m.call#ROOM"},

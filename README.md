@@ -45,7 +45,8 @@ the socket peer address.
 | `GET /healthz` | `200` if any region is ready; otherwise `503`. Returns per-region health flags. |
 | `GET /status` | Separate loopback listener. Includes inventory counts, probe errors and pin counts, but no room identifiers. |
 
-The MSC4195 alias hashes the same compact Go JSON as `lk-jwt-service` v0.9.0, including escapes for `&`, `<`, `>`, U+2028, and U+2029.
+The Python `room_alias()` function returns the MSC4195 alias used by upstream Element `lk-jwt-service` v0.9.0 (Rust), which hashes compact UTF-8 JSON.
+For inventory lookup, the router also recognizes the alias used by the Go fork at `36396965d199`, whose JSON encoding escapes `&`, `<`, `>`, U+2028, and U+2029.
 Requests that lack a recognizable alias and CORS `OPTIONS` requests go to the default healthy issuer, or another healthy issuer if the default is unhealthy.
 If all issuers are unhealthy, these requests go to the default.
 Forwarding caps request bodies at 64 KiB, permits only selected request headers, and strips hop-by-hop response headers.
