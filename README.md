@@ -122,6 +122,44 @@ config = Config.from_file("router.json")  # or Config.from_dict(...) / from_envi
 app = create_app(Router(config))
 ```
 
+## Local-only issuer gate (opt-in)
+
+Use `livekit-local-issuer` in front of one unmodified Element `lk-jwt-service` v0.11.0 when only users of one Matrix homeserver should receive tokens through the public focus URL.
+The gate needs no issuer credentials, regional configuration, inventory, GeoIP, or status listener.
+Element still verifies the OpenID token subject and room membership; the server name in the request is not proof of identity.
+
+Before setting `LIVEKIT_JWT_BIND`, remove `LIVEKIT_JWT_PORT` from the Element issuer's configuration if it is set.
+Set the following alongside the issuer's normal configuration:
+
+```sh
+LIVEKIT_HS_SERVER_NAME=example.org
+LIVEKIT_JWT_BIND=127.0.0.1:8081
+```
+
+Run the gate in the same network namespace as Element:
+
+```sh
+livekit-local-issuer --server-name example.org --port 8080 --issuer-port 8081
+```
+
+When running the gate and Element in separate containers, use a stable shared network namespace, such as a Kubernetes Pod.
+If one container owns the namespace, recreate both containers together whenever that owner is restarted or replaced so the gate can still reach the issuer over loopback.
+
+`--server-name` is required and must exactly match the Matrix homeserver's configured `server_name`, including any port.
+The gate listens on `0.0.0.0` (port `8080` by default) and connects only to `http://127.0.0.1` (issuer port `8081` by default).
+The repository Dockerfile packages the gate as its entrypoint and accepts the same arguments; it runs as a non-root user and needs no writable filesystem.
+For direct MatrixRTC token exchange, advertise the gate's public HTTPS URL (for example, `https://rtc.example.org`) as `livekit_service_url` in the LiveKit focus entry of `/.well-known/matrix/client`.
+Route that URL to the gate, not to the issuer, and do not publish the issuer port.
+
+The gate does not support the Matrix application-service proxy or the stable homeserver-mediated token flow.
+If your deployment requires that flow, plan separate protected access that enforces the same local-only policy, or do not use this gate.
+
+Only `POST /sfu/get` and `POST /get_token` are forwarded.
+Bodies must be uncompressed UTF-8 JSON (at most 64 KiB) without duplicate fields, with an exact local `openid_token.matrix_server_name` and no nonempty `delay_id`.
+The gate answers CORS `OPTIONS` on both token paths without contacting the issuer and returns `503` from `/healthz` unless the issuer's `/healthz` returns `2xx`.
+There are no alternate issuers or redirects.
+Delayed-leave delegation and SFU webhooks are not available through the gate.
+
 ## NixOS
 
 Add `inputs.livekit-sfu-router.url = "github:mindroom-ai/livekit-sfu-router"` to
