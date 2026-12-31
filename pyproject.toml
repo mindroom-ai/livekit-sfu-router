@@ -17,6 +17,7 @@ Repository = "https://github.com/mindroom-ai/livekit-sfu-router"
 
 [project.scripts]
 livekit-sfu-router = "livekit_sfu_router.router:main"
+livekit-local-issuer = "livekit_sfu_router.local_issuer:main"
 
 [dependency-groups]
 dev = ["mypy>=1.14", "pytest>=8.4", "pytest-asyncio>=1.0", "ruff>=0.13"]

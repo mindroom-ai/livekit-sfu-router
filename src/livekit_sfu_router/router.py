@@ -105,6 +105,56 @@ async def read_body(request: web.Request) -> bytes:
     return bytes(body)
 
 
+def upstream_session(timeout: float) -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout),
+        cookie_jar=aiohttp.DummyCookieJar(),
+    )
+
+
+async def forward_request(
+    session: aiohttp.ClientSession,
+    issuer_url: str,
+    request: web.Request,
+    body: bytes,
+    *,
+    reject_redirects: bool = False,
+) -> web.Response:
+    names = REQUEST_HEADERS + (PREFLIGHT_HEADERS if request.method == "OPTIONS" else ())
+    headers = {name: request.headers[name] for name in names if name in request.headers}
+    url = URL(issuer_url.rstrip("/") + request.rel_url.raw_path_qs, encoded=True)
+    try:
+        async with session.request(
+            request.method,
+            url,
+            data=body or None,
+            headers=headers,
+            allow_redirects=False,
+            auto_decompress=False,
+            skip_auto_headers=("Accept", "Accept-Encoding", "Content-Type", "User-Agent"),
+        ) as upstream:
+            if reject_redirects and 300 <= upstream.status < 400:
+                return web.Response(status=502, headers=ERROR_CORS_HEADERS)
+            excluded = HOP_BY_HOP | {
+                field.strip().lower()
+                for value in upstream.headers.getall("Connection", [])
+                for field in value.split(",")
+            }
+            response_headers = CIMultiDict(
+                (name, value)
+                for name, value in upstream.headers.items()
+                if name.lower() not in excluded
+            )
+            response = web.Response(
+                status=upstream.status, body=await upstream.read(), headers=response_headers
+            )
+            return _ensure_error_cors(response)
+    except TimeoutError:
+        return web.Response(status=504, headers=ERROR_CORS_HEADERS)
+    except aiohttp.ClientError:
+        return web.Response(status=502, headers=ERROR_CORS_HEADERS)
+
+
 def _hash_alias(payload: str) -> str:
     digest = hashlib.sha256(payload.encode("utf-8")).digest()
     return base64.b64encode(digest).decode("ascii").rstrip("=")
@@ -166,10 +216,7 @@ class Router:
 
     async def lifecycle(self, _app: web.Application) -> AsyncIterator[None]:
         cfg = self.config
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=cfg.upstream_timeout),
-            cookie_jar=aiohttp.DummyCookieJar(),
-        ) as self.session:
+        async with upstream_session(cfg.upstream_timeout) as self.session:
             geoip = (
                 maxminddb.open_database(cfg.geoip_db_path) if cfg.geoip_db_path else nullcontext()
             )
@@ -363,37 +410,7 @@ class Router:
         return next((r for r in self.regions.values() if r.jwt_ok), self.default)
 
     async def forward(self, region: RegionState, request: web.Request, body: bytes) -> web.Response:
-        names = REQUEST_HEADERS + (PREFLIGHT_HEADERS if request.method == "OPTIONS" else ())
-        headers = {name: request.headers[name] for name in names if name in request.headers}
-        url = URL(region.config.jwt_url.rstrip("/") + request.rel_url.raw_path_qs, encoded=True)
-        try:
-            async with self.session.request(
-                request.method,
-                url,
-                data=body or None,
-                headers=headers,
-                allow_redirects=False,
-                auto_decompress=False,
-                skip_auto_headers=("Accept", "Accept-Encoding", "Content-Type", "User-Agent"),
-            ) as upstream:
-                excluded = HOP_BY_HOP | {
-                    field.strip().lower()
-                    for value in upstream.headers.getall("Connection", [])
-                    for field in value.split(",")
-                }
-                response_headers = CIMultiDict(
-                    (name, value)
-                    for name, value in upstream.headers.items()
-                    if name.lower() not in excluded
-                )
-                response = web.Response(
-                    status=upstream.status, body=await upstream.read(), headers=response_headers
-                )
-                return _ensure_error_cors(response)
-        except TimeoutError:
-            return web.Response(status=504, headers=ERROR_CORS_HEADERS)
-        except aiohttp.ClientError:
-            return web.Response(status=502, headers=ERROR_CORS_HEADERS)
+        return await forward_request(self.session, region.config.jwt_url, request, body)
 
     async def token(self, request: web.Request) -> web.Response:
         body = await read_body(request)

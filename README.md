@@ -122,6 +122,36 @@ config = Config.from_file("router.json")  # or Config.from_dict(...) / from_envi
 app = create_app(Router(config))
 ```
 
+## Local-only issuer gate (opt-in)
+
+Use `livekit-local-issuer` in front of one unmodified Element `lk-jwt-service` v0.11.0 when only users of one Matrix homeserver should receive tokens through the public focus URL.
+The gate needs no issuer credentials, regional configuration, inventory, GeoIP, or status listener.
+Element still verifies the OpenID token subject and room membership; the server name in the request is not proof of identity.
+
+On the Element issuer, set the following alongside its normal configuration:
+
+```sh
+LIVEKIT_HS_SERVER_NAME=example.org
+LIVEKIT_JWT_BIND=127.0.0.1:8081
+```
+
+Run the gate in the same network namespace as Element:
+
+```sh
+livekit-local-issuer --server-name example.org --port 8080 --issuer-port 8081
+```
+
+`--server-name` is required and must exactly match the Matrix homeserver's configured `server_name`, including any port.
+The gate listens on `0.0.0.0` (port `8080` by default) and connects only to `http://127.0.0.1` (issuer port `8081` by default).
+The repository Dockerfile packages the gate as its entrypoint and accepts the same arguments; it runs as a non-root user and needs no writable filesystem.
+Route the public HTTPS focus (for example, `https://rtc.example.org`) to the gate, not to the issuer, and do not publish the issuer port.
+
+Only `POST /sfu/get` and `POST /get_token` are forwarded.
+Bodies must be uncompressed UTF-8 JSON (at most 64 KiB) without duplicate fields, with an exact local `openid_token.matrix_server_name` and no nonempty `delay_id`.
+The gate answers CORS `OPTIONS` on both token paths without contacting the issuer and returns `503` from `/healthz` unless the issuer's `/healthz` returns `2xx`.
+There are no alternate issuers or redirects.
+Delayed-leave delegation, SFU webhooks, and homeserver application-service endpoints are not available through the gate.
+
 ## NixOS
 
 Add `inputs.livekit-sfu-router.url = "github:mindroom-ai/livekit-sfu-router"` to
