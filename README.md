@@ -142,6 +142,9 @@ Run the gate in the same network namespace as Element:
 livekit-local-issuer --server-name example.org --port 8080 --issuer-port 8081
 ```
 
+When running the gate and Element in separate containers, use a stable shared network namespace, such as a Kubernetes Pod.
+If one container owns the namespace, recreate both containers together whenever that owner is restarted or replaced so the gate can still reach the issuer over loopback.
+
 `--server-name` is required and must exactly match the Matrix homeserver's configured `server_name`, including any port.
 The gate listens on `0.0.0.0` (port `8080` by default) and connects only to `http://127.0.0.1` (issuer port `8081` by default).
 The repository Dockerfile packages the gate as its entrypoint and accepts the same arguments; it runs as a non-root user and needs no writable filesystem.
