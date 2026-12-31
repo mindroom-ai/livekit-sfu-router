@@ -38,6 +38,7 @@ def test_config_from_environment(config_data, monkeypatch):
         "UPSTREAM_TIMEOUT_SECONDS": "0",
         "ROOM_CACHE_TTL_SECONDS": "0",
         "FAIL_THRESHOLD": "1",
+        "ROOM_ALIAS_FORMAT": "element-v0.11",
     }
     for key, value in variables.items():
         monkeypatch.setenv(key, value)
@@ -53,10 +54,13 @@ def test_config_from_environment(config_data, monkeypatch):
         upstream_timeout=0,
         room_cache_ttl=0,
         fail_threshold=1,
+        room_alias_format="element-v0.11",
     )
     for key in variables.keys() - {"REGIONS_JSON"}:
         monkeypatch.delenv(key)
-    assert Config.from_environment() == Config((Region(**config_data["regions"][0]),))
+    default = Config.from_environment()
+    assert default == Config((Region(**config_data["regions"][0]),))
+    assert default.room_alias_format == "legacy"
     monkeypatch.setenv("UPSTREAM_TIMEOUT_SECONDS", "-1")
     with pytest.raises(ValueError, match="upstream_timeout"):
         Config.from_environment()
@@ -66,9 +70,16 @@ def test_config_from_environment(config_data, monkeypatch):
 
 
 def test_config_from_dict_and_file(config_data, tmp_path):
-    data = {**config_data, "status_listen_port": 0, "upstream_timeout": 0}
+    data = {
+        **config_data,
+        "status_listen_port": 0,
+        "upstream_timeout": 0,
+        "room_alias_format": "element-v0.11",
+    }
     region = Region(**config_data["regions"][0])
-    expected = Config((region,), status_listen_port=0, upstream_timeout=0)
+    expected = Config(
+        (region,), status_listen_port=0, upstream_timeout=0, room_alias_format="element-v0.11"
+    )
     assert Config.from_dict(data) == expected
     path = tmp_path / "router.json"
     path.write_text(json.dumps(data))
@@ -100,6 +111,8 @@ def test_config_from_dict_and_file(config_data, tmp_path):
         ({"upstream_timeout": -1}, "upstream_timeout"),
         ({"upstream_timeout": False}, "upstream_timeout"),
         ({"room_cache_ttl": -1}, "room_cache_ttl"),
+        ({"room_alias_format": "element-v0.11.0"}, "room_alias_format"),
+        ({"room_alias_format": None}, "room_alias_format"),
     ],
 )
 def test_invalid_config(config_data, overrides, error):

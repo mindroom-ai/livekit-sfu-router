@@ -22,7 +22,7 @@ from aiohttp import web
 from multidict import CIMultiDict
 from yarl import URL
 
-from .config import Config, Region
+from .config import Config, Region, _validate_room_alias_format
 from .livekit import ProbeError as ProbeError
 from .livekit import list_rooms_token as list_rooms_token
 from .livekit import parse_list_rooms
@@ -110,7 +110,7 @@ def _hash_alias(payload: str) -> str:
     return base64.b64encode(digest).decode("ascii").rstrip("=")
 
 
-def _room_key(path: str, raw_body: bytes) -> _RoomKey | None:
+def _room_key(path: str, raw_body: bytes, room_alias_format: str) -> _RoomKey | None:
     try:
         body = json.loads(raw_body)
         if not isinstance(body, dict):
@@ -121,9 +121,14 @@ def _room_key(path: str, raw_body: bytes) -> _RoomKey | None:
             else (body.get("room_id"), body.get("slot_id"))
         )
         if isinstance(room_id, str) and room_id and isinstance(slot_id, str) and slot_id:
+            element_v011 = room_alias_format == "element-v0.11"
+            if element_v011 and slot_id == "m.call#ROOM":
+                slot_id = "m.call#room"
             # Rust serde_json uses compact UTF-8; Go json.Marshal adds these escapes.
             payload = json.dumps([room_id, slot_id], ensure_ascii=False, separators=(",", ":"))
             native = _hash_alias(payload)
+            if element_v011:
+                return native
             go_payload = payload.translate(_GO_JSON_ESCAPES)
             return native if payload == go_payload else (native, _hash_alias(go_payload))
     except (ValueError, RecursionError):
@@ -131,9 +136,12 @@ def _room_key(path: str, raw_body: bytes) -> _RoomKey | None:
     return None
 
 
-def room_alias(path: str, raw_body: bytes) -> str | None:
+def room_alias(
+    path: str, raw_body: bytes, *, room_alias_format: str = Config.room_alias_format
+) -> str | None:
     """Return the upstream Rust issuer's alias for a recognized room."""
-    key = _room_key(path, raw_body)
+    _validate_room_alias_format(room_alias_format)
+    key = _room_key(path, raw_body, room_alias_format)
     return key[0] if isinstance(key, tuple) else key
 
 
@@ -389,7 +397,7 @@ class Router:
 
     async def token(self, request: web.Request) -> web.Response:
         body = await read_body(request)
-        alias = _room_key(request.path, body)
+        alias = _room_key(request.path, body, self.config.room_alias_format)
         if alias is None:
             return await self.forward(self.fallback_issuer(), request, body)
         if (owner := self.active_owner(alias)) is None:

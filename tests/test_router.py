@@ -12,7 +12,16 @@ from yarl import URL
 from livekit_sfu_router import Config, Router, room_alias
 from livekit_sfu_router.router import MAX_BODY_BYTES
 
-from .router_lab import EU_IP, LIVE_ALIAS, LIVE_ROOM, PREFLIGHT_HEADERS, US_IP, join, status
+from .router_lab import (
+    ELEMENT_ALIAS,
+    EU_IP,
+    LIVE_ALIAS,
+    LIVE_ROOM,
+    PREFLIGHT_HEADERS,
+    US_IP,
+    join,
+    status,
+)
 from .router_lab import lab as lab
 
 ROOM_ALIAS_VECTORS = json.loads(
@@ -55,6 +64,17 @@ async def join_uncommon(client, ip=EU_IP):
 )
 def test_room_alias_matches_upstream(path, payload, alias):
     assert room_alias(path, json.dumps(payload).encode()) == alias
+
+
+def test_room_alias_element_v011():
+    legacy = json.dumps({"room": LIVE_ROOM, "slot_id": "ignored"}).encode()
+    mixed = json.dumps({"room_id": LIVE_ROOM, "slot_id": "m.call#Room"}).encode()
+    assert room_alias("/sfu/get", legacy, room_alias_format="element-v0.11") == ELEMENT_ALIAS
+    assert room_alias("/get_token", mixed, room_alias_format="element-v0.11") == room_alias(
+        "/get_token", mixed
+    )
+    with pytest.raises(ValueError, match="room_alias_format"):
+        room_alias("/sfu/get", b"{}", room_alias_format="element-v0.11.0")
 
 
 async def test_geoip_uses_trusted_ip_and_defaults_for_unknown(lab):
@@ -100,6 +120,32 @@ async def test_active_rooms_survive_restart_and_resolve_duplicates(lab):
         lab.eu.rooms[0]["numParticipants"] = 0
         await router.probe_all()
         assert await (await join(client, ip=EU_IP)).text() == "us"
+        lower = await join(client, ip=EU_IP, path="/get_token", slot="m.call#room")
+        assert await lower.text() == "eu"
+
+
+async def test_element_v011_inventory_survives_pin_release_and_restart(lab):
+    async with lab.router(room_alias_format="element-v0.11", probe_interval=60) as (client, router):
+        assert await (await join(client)).text() == "us"
+        assert len(router.pins) == 1
+        lab.us.rooms = [{"name": ELEMENT_ALIAS, "numParticipants": 1}]
+        # An occupied default would win if the two spellings were alternate aliases.
+        lab.eu.rooms = [{"name": LIVE_ALIAS, "numParticipants": 1}]
+        await router.probe_all()
+        assert not router.pins
+        assert await (await join(client, ip=EU_IP)).text() == "us"
+
+    async with lab.router(room_alias_format="element-v0.11") as (client, router):
+        assert await (await join(client, ip=EU_IP)).text() == "us"
+        lower = await join(client, ip=EU_IP, path="/get_token", slot="m.call#room")
+        assert await lower.text() == "us"
+        raw = b'{ "slot_id": "m.call#ROOM", "room_id": "!live:example.org" }\n'
+        response = await client.post(
+            "/get_token", data=raw, headers={"Content-Type": "application/json", "X-Real-Ip": EU_IP}
+        )
+        assert await response.text() == "us"
+        assert lab.us.calls[-1][3] == raw
+        assert not router.pins
 
 
 @pytest.mark.parametrize(("occupied", "empty"), [("alias", "go_alias"), ("go_alias", "alias")])
@@ -118,6 +164,14 @@ async def test_uncommon_slot_routes_to_occupied_owner(lab, occupied, empty):
         assert (await join_uncommon(client)).status == 503
         assert not lab.eu.calls
         assert len(lab.us.calls) == 1
+
+
+async def test_element_v011_uses_only_native_inventory_alias(lab):
+    lab.eu.rooms = [{"name": UNCOMMON["alias"], "numParticipants": 0}]
+    lab.us.rooms = [{"name": UNCOMMON["go_alias"], "numParticipants": 2}]
+    async with lab.router(room_alias_format="element-v0.11") as (client, router):
+        assert await (await join_uncommon(client, US_IP)).text() == "eu"
+        assert not router.pins
 
 
 async def test_uncommon_slot_go_inventory_retires_pin(lab):
@@ -164,7 +218,14 @@ def test_active_owner_ranks_multiple_non_default_regions(lab):
     assert router.active_owner(LIVE_ALIAS) is router.regions["us"]
 
 
-async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
+@pytest.mark.parametrize(
+    ("options", "slot", "alias"),
+    [
+        ({}, "m.call#ROOM", LIVE_ALIAS),
+        ({"room_alias_format": "element-v0.11"}, "m.call#room", ELEMENT_ALIAS),
+    ],
+)
+async def test_concurrent_cross_endpoint_joins_share_first_placement(lab, options, slot, alias):
     first_arrived, second_reached_eu, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def hold_first():
@@ -177,12 +238,12 @@ async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
         second_reached_eu.set()
 
     lab.eu.jwt_hook = mark_eu
-    async with lab.router() as (client, router):
+    async with lab.router(**options) as (client, router):
         first = asyncio.create_task(join(client))
         second = None
         try:
             await asyncio.wait_for(first_arrived.wait(), 2)
-            second = asyncio.create_task(join(client, ip=EU_IP, path="/get_token"))
+            second = asyncio.create_task(join(client, ip=EU_IP, path="/get_token", slot=slot))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(second_reached_eu.wait(), 0.1)
         finally:
@@ -190,6 +251,7 @@ async def test_concurrent_cross_endpoint_joins_share_first_placement(lab):
             responses = await asyncio.gather(first, *([second] if second else []))
         assert [await response.text() for response in responses] == ["us", "us"]
         assert not lab.eu.calls
+        assert list(router.pins) == [alias]
         assert len(router._locks) == 0
 
 

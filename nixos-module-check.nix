@@ -49,6 +49,8 @@ let
   geoipPath = ./LICENSE;
   withGeoip = eval (options // { geoipDbPath = geoipPath; });
   geoipConfigFile = lib.head withGeoip.systemd.services.livekit-sfu-router.restartTriggers;
+  withElement = eval (options // { roomAliasFormat = "element-v0.11"; });
+  elementConfigFile = lib.head withElement.systemd.services.livekit-sfu-router.restartTriggers;
   failed = config: map (a: lib.removePrefix prefix a.message) (lib.filter
     (a: !a.assertion && lib.hasPrefix prefix a.message) config.assertions);
   prefix = "services.livekit-sfu-router: ";
@@ -88,6 +90,8 @@ pkgs.runCommand "livekit-sfu-router-nixos-module-check" { } ''
 
   config = Config.from_file("${configFile}")
   assert config.status_listen_host == "::1" and config.geoip_db_path == ""
+  assert config.room_alias_format == "legacy"
+  assert Config.from_file("${elementConfigFile}").room_alias_format == "element-v0.11"
   assert Config.from_file("${geoipConfigFile}").geoip_db_path == "${geoipPath}"
   eu, us = config.regions
   assert eu.name == "eu" and eu.default and eu.media_tcp_host is None
