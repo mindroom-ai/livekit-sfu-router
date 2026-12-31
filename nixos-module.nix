@@ -17,6 +17,7 @@ let
     upstream_timeout = cfg.upstreamTimeoutSeconds;
     room_cache_ttl = cfg.roomCacheTtlSeconds;
     fail_threshold = cfg.failThreshold;
+    room_alias_format = cfg.roomAliasFormat;
     regions = map (r: {
       inherit (r) name lat lon default;
       jwt_url = r.jwtUrl;
@@ -52,6 +53,7 @@ in
     upstreamTimeoutSeconds = option types.number 10.0 "Token issuer request timeout, in seconds (zero disables it).";
     roomCacheTtlSeconds = option types.number 30.0 "Initial room placement pin duration, in seconds.";
     failThreshold = option types.ints.positive 2 "Consecutive ListRooms or media TCP failures before marking that probe unhealthy.";
+    roomAliasFormat = option (types.enum [ "legacy" "element-v0.11" ]) "legacy" "Room alias format shared by all regional token issuers.";
     memoryMax = option types.str "256M" "Systemd memory limit for the router service.";
     logLevel = option (types.enum [ "CRITICAL" "ERROR" "WARNING" "INFO" "DEBUG" ]) "INFO" "Python logging level.";
     after = option (types.listOf types.str) [ ] "Additional systemd ordering dependencies.";

@@ -40,13 +40,24 @@ the socket peer address.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `POST /sfu/get` | Legacy MatrixRTC token exchange; derives the room alias from `room` and the `m.call#ROOM` slot. |
-| `POST /get_token` | MSC4195 token exchange; derives the alias from `room_id` and `slot_id`. |
+| `POST /sfu/get` | Legacy MatrixRTC token exchange; derives the alias from `room` and the implicit `m.call#ROOM` slot before applying the configured format. |
+| `POST /get_token` | MSC4195 token exchange; derives the alias from `room_id` and `slot_id` using the configured format. |
 | `GET /healthz` | `200` if any region is ready; otherwise `503`. Returns per-region health flags. |
 | `GET /status` | Separate loopback listener. Includes inventory counts, probe errors and pin counts, but no room identifiers. |
 
-The Python `room_alias()` function returns the MSC4195 alias used by upstream Element `lk-jwt-service` v0.9.0 (Rust), which hashes compact UTF-8 JSON.
-For inventory lookup, the router also recognizes the alias used by the Go fork at `36396965d199`, whose JSON encoding escapes `&`, `<`, `>`, U+2028, and U+2029.
+| `room_alias_format` | Compatible issuers and behavior |
+| --- | --- |
+| `legacy` (default) | Element `lk-jwt-service` v0.9.0 (Rust), with additional inventory lookup for the Go fork at `36396965d199`, whose JSON encoding escapes `&`, `<`, `>`, U+2028, and U+2029; slot spellings stay distinct. |
+| `element-v0.11` | Unmodified Element `lk-jwt-service` v0.11.0; maps only `m.call#ROOM` to `m.call#room` on both token endpoints and recognizes only the compact UTF-8 JSON alias, with no Go fallback. |
+
+Alias formats affect routing only and never change the forwarded request body.
+The Python `room_alias()` helper returns the compact UTF-8 JSON alias for the selected `room_alias_format` keyword, which defaults to `legacy`.
+After an initial pin is released or the router restarts, the room's alias in reachable `ListRooms` inventory keeps callers on its owner.
+
+For `element-v0.11`, pin every regional Element issuer to the exact `v0.11.0` release rather than a moving tag.
+Before switching or rolling back formats, drain calls and let pending delayed leaves complete.
+Switch the router and every regional issuer together; do not mix issuer formats.
+
 Requests that lack a recognizable alias and CORS `OPTIONS` requests go to the default healthy issuer, or another healthy issuer if the default is unhealthy.
 If all issuers are unhealthy, these requests go to the default.
 Forwarding caps request bodies at 64 KiB, permits only selected request headers, and strips hop-by-hop response headers.
@@ -99,6 +110,7 @@ omit both (or set both to `null`) otherwise. It does not check UDP media quality
 | `upstream_timeout` | `UPSTREAM_TIMEOUT_SECONDS` | `10.0` (zero disables the total timeout) |
 | `room_cache_ttl` | `ROOM_CACHE_TTL_SECONDS` | `30.0` |
 | `fail_threshold` | `FAIL_THRESHOLD` | `2` |
+| `room_alias_format` | `ROOM_ALIAS_FORMAT` | `legacy` |
 
 For Python embedding, use the configured `aiohttp` application. Running its
 startup and cleanup hooks also starts and stops the probe task and status listener.
@@ -134,6 +146,8 @@ services.livekit-sfu-router = {
   ];
 };
 ```
+
+The NixOS option `services.livekit-sfu-router.roomAliasFormat` defaults to `"legacy"`; set it to `"element-v0.11"` only when all regional issuers use that format.
 
 Use a quoted runtime path for `keyFile`, not a Nix path to plaintext. Systemd
 loads each key via `LoadCredential`; generated JSON contains runtime credential

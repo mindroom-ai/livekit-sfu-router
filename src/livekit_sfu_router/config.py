@@ -67,6 +67,11 @@ def _is_loopback(value: object) -> bool:
         return False
 
 
+def _validate_room_alias_format(value: object) -> None:
+    if not isinstance(value, str) or value not in ("legacy", "element-v0.11"):
+        raise ValueError("room_alias_format must be 'legacy' or 'element-v0.11'")
+
+
 @dataclass(frozen=True)
 class Config:
     regions: tuple[Region, ...]
@@ -80,6 +85,7 @@ class Config:
     upstream_timeout: float = 10.0
     room_cache_ttl: float = 30.0
     fail_threshold: int = 2
+    room_alias_format: str = "legacy"
 
     def __post_init__(self) -> None:
         if not isinstance(self.regions, tuple) or not all(
@@ -102,6 +108,7 @@ class Config:
                 raise ValueError(f"{name} must be an integer in [0, 65535]")
         if type(self.fail_threshold) is not int or self.fail_threshold < 1:
             raise ValueError("fail_threshold must be an integer of at least 1")
+        _validate_room_alias_format(self.room_alias_format)
         for name, timeout in (
             ("probe_interval", self.probe_interval),
             ("probe_timeout", self.probe_timeout),
@@ -148,5 +155,6 @@ class Config:
             upstream_timeout=float(get("UPSTREAM_TIMEOUT_SECONDS", str(cls.upstream_timeout))),
             room_cache_ttl=float(get("ROOM_CACHE_TTL_SECONDS", str(cls.room_cache_ttl))),
             fail_threshold=int(get("FAIL_THRESHOLD", str(cls.fail_threshold))),
+            room_alias_format=get("ROOM_ALIAS_FORMAT", cls.room_alias_format),
         )
         return cls.from_dict(data)

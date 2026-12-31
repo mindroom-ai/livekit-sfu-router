@@ -18,6 +18,8 @@ US_IP = "8.8.8.8"
 EU_IP = "1.1.1.1"
 LIVE_ROOM = "!live:example.org"
 LIVE_ALIAS = "NPdzG9eeGDe+o9v96CLLh2Uz0cw6+Hlud0qij9HRb2g"
+# Derived independently from ["!live:example.org","m.call#room"].
+ELEMENT_ALIAS = "S1JUEh/Jtg7/zu1C6xeW5QMaPjzXGBHoblPIxyjfCUc"
 PREFLIGHT_HEADERS = {
     "Origin": "https://example.org",
     "Access-Control-Request-Method": "POST",
@@ -132,8 +134,8 @@ async def lab(tmp_path, monkeypatch):
         yield Lab(*peers)
 
 
-async def join(client, room=LIVE_ROOM, ip=US_IP, *, path="/sfu/get"):
-    payload = {"room": room} if path == "/sfu/get" else {"room_id": room, "slot_id": "m.call#ROOM"}
+async def join(client, room=LIVE_ROOM, ip=US_IP, *, path="/sfu/get", slot="m.call#ROOM"):
+    payload = {"room": room} if path == "/sfu/get" else {"room_id": room, "slot_id": slot}
     return await client.post(path, json=payload, headers={"X-Real-Ip": ip})
 
 
